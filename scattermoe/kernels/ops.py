@@ -3,7 +3,10 @@ import triton
 import triton.language as tl
 from typing import Optional
 
-BLOCK_M = 128
+import torch.cuda
+_cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+# Blackwell (sm_120) requires smaller block sizes to avoid illegal memory access
+BLOCK_M = 64 if _cap[0] >= 12 else 128
 ALLOW_TF32 = True
 
 
@@ -189,6 +192,25 @@ def _config_XtY():
     ]
 
 def group_bwd_W(DY, X, expert_offsets, E, has_bias=False):
+    if _cap[0] >= 12:
+        # Blackwell (sm_120) fallback: _groupXtY Triton kernel produces illegal
+        # memory access on sm_120, likely due to tl.swizzle2d incompatibility.
+        # Use per-expert contiguous-slice matmuls instead.
+        K = X.size(-1)
+        N = DY.size(-1)
+        n_experts = expert_offsets.size(0)
+        offsets_list = expert_offsets.detach().cpu().tolist()
+        DW = DY.new_zeros(E, K, N)
+        Db = DY.new_zeros(E, N) if has_bias else None
+        start = 0
+        for e in range(n_experts):
+            end = offsets_list[e]
+            if end > start:
+                DW[e] = X[start:end].t() @ DY[start:end]
+                if has_bias:
+                    Db[e] = DY[start:end].sum(0)
+            start = end
+        return DW, Db
     DWt = torch.zeros((E, DY.size(-1), X.size(-1)), device=DY.device, dtype=DY.dtype)
     DW = DWt.permute(0, 2, 1)
     if has_bias:

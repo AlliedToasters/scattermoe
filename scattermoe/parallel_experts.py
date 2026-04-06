@@ -21,6 +21,18 @@ def flatten_sort_count(expert_idxs: torch.Tensor, num_experts: int):
         return sorted_expert_idxs, sorted_scattered_idxs, expert_offsets
 
 
+def flatten_sort_count_eager(expert_idxs: torch.Tensor, num_experts: int):
+    """Non-compiled variant for use inside torch.compile'd models on Blackwell.
+    The @torch.compile on flatten_sort_count conflicts with outer model compilation
+    on sm_120, causing illegal memory access errors."""
+    with torch.no_grad():
+        flattened_expert_idxs = expert_idxs.flatten()
+        sorted_expert_idxs, sorted_scattered_idxs = torch.sort(flattened_expert_idxs)
+        expert_counts = flattened_expert_idxs.bincount(minlength=num_experts)
+        expert_offsets = expert_counts.cumsum(-1)
+        return sorted_expert_idxs, sorted_scattered_idxs, expert_offsets
+
+
 
 class ParallelLinear(torch.autograd.Function):
     @staticmethod
@@ -109,7 +121,10 @@ class ParallelLinear(torch.autograd.Function):
 
             d_expanded_input = kernels.ops.scatter2scatter(
                 X=grouped_grad_out, x_grouped=True,
-                W=expert_weights.permute(0, 2, 1),
+                # .contiguous() required for Blackwell (sm_120): the Triton kernel's
+                # stride-based pointer arithmetic produces invalid addresses with
+                # non-contiguous (permuted) weight tensors on sm_120.
+                W=expert_weights.permute(0, 2, 1).contiguous(),
                 sorted_expert_idxs=sorted_expert_idxs,
                 sorted_scattered_idxs=sorted_scattered_idxs,
                 k=1,
